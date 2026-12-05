@@ -76,8 +76,6 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
 
@@ -94,7 +92,8 @@ jobs:
         with:
           images: ghcr.io/samaita/address-quality
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            # Never publish a mutable tag: a moving :latest is what made
+            # staging unable to say which build it was running.
             type=sha,prefix=sha-,format=short
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
@@ -110,63 +109,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-  # Runs only for code that already landed on main, on the homeserver runner
-  # that can reach the K3s API. Fork PRs never get here.
-  deploy-staging:
-    needs: [build-push]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, aq-staging]
-    timeout-minutes: 15
-    environment:
-      name: staging
-      url: http://address-quality.service.loc
-    steps:
-      - name: Roll out the new image
-        run: |
-          set -euo pipefail
-          kubectl -n aq-staging rollout restart deployment/address-quality-staging
-          kubectl -n aq-staging rollout status deployment/address-quality-staging --timeout=300s
-
-      - name: Verify the pushed digest is what runs
-        env:
-          EXPECTED_DIGEST: ${{ needs.build-push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          echo "expected digest: ${EXPECTED_DIGEST}"
-          if [ -z "${EXPECTED_DIGEST}" ]; then
-            echo "::error::build-push produced no digest output"; exit 1
-          fi
-          for i in $(seq 1 24); do
-            IMAGE_ID=$(kubectl -n aq-staging get pods -l app=address-quality-staging \
-              -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' 2>/dev/null || true)
-            echo "attempt ${i}: ${IMAGE_ID}"
-            case "$IMAGE_ID" in
-              *"${EXPECTED_DIGEST}"*) echo "staging runs the new digest"; exit 0 ;;
-            esac
-            sleep 5
-          done
-          echo "::error::staging is not running ${EXPECTED_DIGEST}"
-          exit 1
-
-      - name: Smoke test through the ingress
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 12); do
-            if curl -fsS -m 5 http://address-quality.service.loc/health | grep -q '"status":"ok"'; then
-              echo "staging healthy"; exit 0
-            fi
-            sleep 5
-          done
-          echo "::error::staging health check failed"; exit 1
-
-      - name: Summary
-        if: always()
-        run: |
-          {
-            echo "### Staging deploy"
-            echo ""
-            echo "- commit: \`${{ github.sha }}\`"
-            echo "- digest: \`${{ needs.build-push.outputs.digest }}\`"
-            echo "- url: http://address-quality.service.loc"
-          } >> "$GITHUB_STEP_SUMMARY"

@@ -260,11 +260,14 @@ CI (`.github/workflows/ci.yml`) publishes images to GHCR and now also drives sta
 
 Pull requests must pass the `checks` job — `go vet`, a build of both binaries, `go test ./...` with a coverage profile, and a coverage floor (`MIN_COVERAGE`, currently 35 against a 35.1% baseline). The profile is kept as a build artifact.
 
-Merging to `main` runs `build-push` and then `deploy-staging`. `deploy-staging` executes on the self-hosted runner labelled `aq-staging` (the homeserver), because only it can reach the K3s API. It restarts `deployment/address-quality-staging` in the `aq-staging` namespace, waits for the rollout, asserts the running container's image ID contains the digest the build just pushed, and smoke-tests `/health` through `address-quality.service.loc`.
+Merging to `main` runs `build-push`, which publishes `sha-<short>` and any `v*` tags to GHCR (no `latest`, deliberately). It does **not** deploy. Staging is deployed by changing the pinned image in `samaita/infra`, so git always records exactly which build is running and a rollback is just pinning an older `sha-<short>`:
 
-Pull-request jobs deliberately run on GitHub-hosted runners: this repository is public, so fork PRs must never execute on the homeserver.
+```yaml
+# clusters/homeserver-staging/apps/address-quality-staging/resources.yaml
+image: ghcr.io/samaita/address-quality:sha-3daf8dd@sha256:26aeb736...
+```
 
-Staging rollback: staging tracks the mutable `:latest` tag, so reverting code means pointing the staging manifest in `samaita/infra` at a pinned `:sha-<short>` of the last good build and letting Flux apply it. Details and the data-seeding steps are in the infra repository, `clusters/homeserver-staging/apps/address-quality-staging/README.md`.
+Forward and rollback are the same operation, there is no rebuild, and no application commit is involved. `samaita/infra` never references a mutable tag.
 
 ## Production
 
