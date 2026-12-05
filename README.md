@@ -245,9 +245,28 @@ Contributions, discussions, bug reports, and suggestions are welcome. The projec
 
 # Production Deployment
 
-The stack runs on a VPS with podman. CI (`.github/workflows/ci.yml`) only builds and uploads one immutable image to GHCR; it never deploys:
+Two environments exist:
 
-- `ghcr.io/samaita/address-quality` — backend API
+| Environment | How it deploys | Where it runs |
+|---|---|---|
+| Staging | pipeline, on every merge to `main` | K3s on the homeserver, Flux-managed from `samaita/infra`, `http://address-quality.service.loc` |
+| Production | manual operator step, until the runner pipeline replaces it | VPS, podman |
+
+CI (`.github/workflows/ci.yml`) publishes images to GHCR and now also drives staging:
+
+- `ghcr.io/samaita/address-quality` — backend API, tagged `latest`, `sha-<short>`, and `v*` on tags
+
+## Staging pipeline
+
+Pull requests must pass the `checks` job — `go vet`, a build of both binaries, `go test ./...` with a coverage profile, and a coverage floor (`MIN_COVERAGE`, currently 35 against a 35.1% baseline). The profile is kept as a build artifact.
+
+Merging to `main` runs `build-push` and then `deploy-staging`. `deploy-staging` executes on the self-hosted runner labelled `aq-staging` (the homeserver), because only it can reach the K3s API. It restarts `deployment/address-quality-staging` in the `aq-staging` namespace, waits for the rollout, asserts the running container's image ID contains the digest the build just pushed, and smoke-tests `/health` through `address-quality.service.loc`.
+
+Pull-request jobs deliberately run on GitHub-hosted runners: this repository is public, so fork PRs must never execute on the homeserver.
+
+Staging rollback: staging tracks the mutable `:latest` tag, so reverting code means pointing the staging manifest in `samaita/infra` at a pinned `:sha-<short>` of the last good build and letting Flux apply it. Details and the data-seeding steps are in the infra repository, `clusters/homeserver-staging/apps/address-quality-staging/README.md`.
+
+## Production
 
 Deployment is a manual, operator-run step on the VPS: `deploy.sh` pulls the image and updates the podman container. Config and data live on the host:
 
