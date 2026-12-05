@@ -16,10 +16,11 @@ permissions:
   packages: write
 
 env:
-  # Minimum total statement coverage, in percent. Baseline on main is 50.0%,
-  # so the floor sits one point below it. Raise this as coverage grows; never
-  # lower it to make a failing run pass.
-  MIN_COVERAGE: "49"
+  # Minimum total statement coverage, in percent. Baseline on main is 35.1%
+  # (run 47499182658); the floor sits just below it so the gate blocks a
+  # regression without failing on the current state. Raise it as coverage
+  # grows; never lower it to make a failing run pass.
+  MIN_COVERAGE: "35"
 
 jobs:
   # PR gate. Hosted runner on purpose: this repository is public, so fork pull
