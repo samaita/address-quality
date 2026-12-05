@@ -15,10 +15,20 @@ permissions:
   contents: read
   packages: write
 
+env:
+  # Minimum total statement coverage, in percent. Baseline on main is 50.0%,
+  # so the floor sits one point below it. Raise this as coverage grows; never
+  # lower it to make a failing run pass.
+  MIN_COVERAGE: "49"
+
 jobs:
-  backend-checks:
+  # PR gate. Hosted runner on purpose: this repository is public, so fork pull
+  # requests must never execute on the self-hosted homeserver runner.
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
 
@@ -30,25 +40,43 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test ./...
-
-      - name: Build smoke
+      - name: Build
         run: go build -o /dev/null ./cmd/server ./cmd/seeder
 
+      - name: Test with coverage
+        run: go test ./... -covermode=atomic -coverprofile=coverage.out
+
+      - name: Coverage gate
+        run: |
+          set -euo pipefail
+          go tool cover -func=coverage.out > coverage-func.txt
+          TOTAL=$(awk '/^total:/ {gsub("%","",$NF); print $NF}' coverage-func.txt)
+          echo "### Coverage: ${TOTAL}% (minimum ${MIN_COVERAGE}%)" >> "$GITHUB_STEP_SUMMARY"
+          if awk -v total="$TOTAL" -v min="$MIN_COVERAGE" 'BEGIN { exit !(total + 0 >= min + 0) }'; then
+            echo "coverage ${TOTAL}% meets minimum ${MIN_COVERAGE}%"
+          else
+            echo "::error::total coverage ${TOTAL}% is below the required ${MIN_COVERAGE}%"
+            exit 1
+          fi
+
+      - name: Upload coverage profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            coverage.out
+            coverage-func.txt
+          if-no-files-found: warn
+          retention-days: 14
+
   build-push:
-    needs: [backend-checks]
+    needs: [checks]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: backend
-            image: ghcr.io/samaita/address-quality
-            context: .
-            dockerfile: Dockerfile
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
 
@@ -63,20 +91,81 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ matrix.image }}
+          images: ghcr.io/samaita/address-quality
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-,format=short
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
+          context: .
+          file: Dockerfile
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Runs only for code that already landed on main, on the homeserver runner
+  # that can reach the K3s API. Fork PRs never get here.
+  deploy-staging:
+    needs: [build-push]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, aq-staging]
+    timeout-minutes: 15
+    environment:
+      name: staging
+      url: http://address-quality.service.loc
+    steps:
+      - name: Roll out the new image
+        run: |
+          set -euo pipefail
+          kubectl -n aq-staging rollout restart deployment/address-quality-staging
+          kubectl -n aq-staging rollout status deployment/address-quality-staging --timeout=300s
+
+      - name: Verify the pushed digest is what runs
+        env:
+          EXPECTED_DIGEST: ${{ needs.build-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "expected digest: ${EXPECTED_DIGEST}"
+          if [ -z "${EXPECTED_DIGEST}" ]; then
+            echo "::error::build-push produced no digest output"; exit 1
+          fi
+          for i in $(seq 1 24); do
+            IMAGE_ID=$(kubectl -n aq-staging get pods -l app=address-quality-staging \
+              -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' 2>/dev/null || true)
+            echo "attempt ${i}: ${IMAGE_ID}"
+            case "$IMAGE_ID" in
+              *"${EXPECTED_DIGEST}"*) echo "staging runs the new digest"; exit 0 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::staging is not running ${EXPECTED_DIGEST}"
+          exit 1
+
+      - name: Smoke test through the ingress
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 12); do
+            if curl -fsS -m 5 http://address-quality.service.loc/health | grep -q '"status":"ok"'; then
+              echo "staging healthy"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::staging health check failed"; exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Staging deploy"
+            echo ""
+            echo "- commit: \`${{ github.sha }}\`"
+            echo "- digest: \`${{ needs.build-push.outputs.digest }}\`"
+            echo "- url: http://address-quality.service.loc"
+          } >> "$GITHUB_STEP_SUMMARY"
